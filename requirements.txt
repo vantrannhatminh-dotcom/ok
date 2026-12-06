@@ -1,0 +1,5 @@
+google-genai
+winocr
+mss
+pillow
+keyboard
