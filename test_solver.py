@@ -1,14 +1,19 @@
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from PIL import Image
 from overlay import NativeOverlay
 from solver_core import (
     PROMPT,
     RESPONSE_SCHEMA,
     CombinedSolverApp,
+    ask_model,
+    build_fallback_providers,
     build_option_index_from_words,
     compute_crop_bounds,
+    parse_api_keys,
+    prepare_send_image,
     resolve_dot_position,
 )
 
@@ -150,6 +155,183 @@ class TestOcrLayoutParser(unittest.TestCase):
         finally:
             app.overlay.stop()
 
+    def test_503_cooldown_and_fallback(self):
+        img = Image.new("RGB", (200, 200), "white")
+        ok_resp = MagicMock()
+        ok_resp.text = '{"answers": [{"cau": 1, "analysis": "ok", "letter": "A", "box": [100, 100, 120, 120]}]}'
+        ok_resp.usage_metadata.total_token_count = 10
+
+        client = MagicMock()
+        client.models.generate_content.side_effect = [
+            Exception("503 UNAVAILABLE: model overloaded"),
+            ok_resp,
+            ok_resp,
+        ]
+        cooldown = {}
+        models = ("gemini-3.5-flash", "gemini-3.5-flash-lite")
+
+        answers, err = ask_model(
+            client,
+            img,
+            models=models,
+            cooldown=cooldown,
+            overload_cooldown_seconds=60,
+            crop_margins=False,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(len(answers), 1)
+        self.assertIn(("gemini", "key#1", "gemini-3.5-flash"), cooldown)
+        self.assertGreater(cooldown[("gemini", "key#1", "gemini-3.5-flash")], time.time())
+
+        # Second call must skip gemini-3.5-flash and go straight to lite
+        answers2, err2 = ask_model(
+            client,
+            img,
+            models=models,
+            cooldown=cooldown,
+            overload_cooldown_seconds=60,
+            crop_margins=False,
+        )
+        self.assertIsNone(err2)
+        self.assertEqual(len(answers2), 1)
+        called_models = [
+            c.kwargs["model"] for c in client.models.generate_content.call_args_list
+        ]
+        self.assertEqual(
+            called_models,
+            ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"],
+        )
+
+    def test_all_models_in_cooldown_skips_api(self):
+        img = Image.new("RGB", (200, 200), "white")
+        client = MagicMock()
+        cooldown = {
+            ("gemini", "key#1", "gemini-3.5-flash"): time.time() + 40,
+            ("gemini", "key#1", "gemini-3.5-flash-lite"): time.time() + 35,
+        }
+        answers, err = ask_model(
+            client,
+            img,
+            models=("gemini-3.5-flash", "gemini-3.5-flash-lite"),
+            cooldown=cooldown,
+            crop_margins=False,
+        )
+        self.assertIsNone(answers)
+        self.assertIn("tất cả model/API đang tạm nghỉ", err)
+        client.models.generate_content.assert_not_called()
+
+    def test_multi_key_rotation_and_fallback_provider(self):
+        self.assertEqual(parse_api_keys(" k1, k2 ; k1 \n k3 "), ["k1", "k2", "k3"])
+
+        img = Image.new("RGB", (2400, 1400), "white")
+        jpeg_bytes, top, bottom, orig_h = prepare_send_image(img, crop_margins=False, max_dim=1200)
+        self.assertTrue(jpeg_bytes.startswith(b"\xff\xd8"))
+        self.assertEqual((top, bottom, orig_h), (0, 1400, 1400))
+
+        ok_resp = MagicMock()
+        ok_resp.text = '{"answers": [{"cau": 2, "analysis": "ok", "letter": "B", "box": [100, 100, 120, 120]}]}'
+        ok_resp.usage_metadata.total_token_count = 15
+
+        c1 = MagicMock()
+        c1.models.generate_content.side_effect = Exception("429 RESOURCE_EXHAUSTED")
+        c2 = MagicMock()
+        c2.models.generate_content.return_value = ok_resp
+
+        cooldown = {}
+        answers, err = ask_model(
+            [("key#1", c1), ("key#2", c2)],
+            img,
+            models=("gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            cooldown=cooldown,
+            crop_margins=False,
+            max_parallel=1,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(answers[0]["letter"], "B")
+        c2.models.generate_content.assert_called_once()
+        self.assertEqual(
+            c2.models.generate_content.call_args.kwargs["model"],
+            "gemini-3.8-flash",
+        )
+
+        # Now test fallback to OpenRouter when Gemini fails with 503
+        c2.models.generate_content.side_effect = Exception("503 UNAVAILABLE")
+        providers = build_fallback_providers(openrouter_key="or-test-key", groq_key="")
+        with patch("solver_core._call_openai_compatible") as mock_oai:
+            mock_oai.return_value = (
+                '{"answers": [{"cau": 3, "analysis": "or", "letter": "C", "box": [100, 100, 120, 120]}]}',
+                42,
+            )
+            answers_fb, err_fb = ask_model(
+                [("key#2", c2)],
+                img,
+                models=("gemini-3.8-flash",),
+                cooldown={},
+                crop_margins=False,
+                fallback_providers=providers,
+            )
+        self.assertIsNone(err_fb)
+        self.assertEqual(answers_fb[0]["letter"], "C")
+        mock_oai.assert_called_once()
+
+    def test_parallel_wave_fastest_wins(self):
+        img = Image.new("RGB", (200, 200), "white")
+        fast_resp = MagicMock()
+        fast_resp.text = '{"answers": [{"cau": 1, "analysis": "fast", "letter": "D", "box": [100, 100, 120, 120]}]}'
+        fast_resp.usage_metadata.total_token_count = 12
+
+        def slow_call(**kwargs):
+            time.sleep(0.35)
+            raise Exception("503 UNAVAILABLE")
+
+        c_slow = MagicMock()
+        c_slow.models.generate_content.side_effect = slow_call
+        c_fast = MagicMock()
+        c_fast.models.generate_content.return_value = fast_resp
+
+        t0 = time.time()
+        answers, err = ask_model(
+            [("key#1", c_slow), ("key#2", c_fast)],
+            img,
+            models=("gemini-3.8-flash", "gemini-3.6-flash"),
+            cooldown={},
+            crop_margins=False,
+            max_parallel=2,
+        )
+        elapsed = time.time() - t0
+        self.assertIsNone(err)
+        self.assertEqual(answers[0]["letter"], "D")
+        self.assertLess(elapsed, 0.25)
+
+    def test_trigger_solve_ignores_overlapping_click_while_busy(self):
+        app = CombinedSolverApp(
+            api_key="dummy-key",
+            enable_hotkeys=False,
+            use_middle_click=False,
+            debounce_seconds=0.0,
+        )
+        try:
+            app.busy = True
+            app.generation = 5
+            app.last_trigger_time = time.time()
+            with patch("solver_core.threading.Thread") as mock_thread:
+                app.trigger_solve()
+                mock_thread.assert_not_called()
+                self.assertEqual(app.generation, 5)
+
+            # After 2.5s, middle-click should cancel the stuck turn and start a new one
+            app.last_trigger_time = time.time() - 3.0
+            with patch("solver_core.threading.Timer"), \
+                 patch("solver_core.threading.Thread") as mock_thread:
+                app.trigger_solve()
+                mock_thread.assert_called_once()
+                self.assertEqual(app.generation, 6)
+
+            app._watchdog_expired(6)
+            self.assertFalse(app.busy)
+        finally:
+            app.overlay.stop()
+
 
 class TestWin32Overlay(unittest.TestCase):
     def test_overlay_lifecycle_pooling_and_topmost_timer(self):
@@ -163,6 +345,7 @@ class TestWin32Overlay(unittest.TestCase):
             # Let the 800ms periodic TOPMOST timer fire at least once
             time.sleep(0.95)
             overlay.mark([(300, 300, 18)], auto_hide_seconds=0.25)
+            overlay.set_status_text("B", auto_hide_seconds=0.25)
             time.sleep(0.35)
             overlay.clear()
         finally:

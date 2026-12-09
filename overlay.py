@@ -64,7 +64,9 @@ SM_CYSCREEN = 1
 
 AUTO_HIDE_TIMER_ID = 1
 TOPMOST_TIMER_ID = 2
+BLINK_TIMER_ID = 3
 TOPMOST_INTERVAL_MS = 800
+BLINK_INTERVAL_MS = 350
 
 WNDPROC = ctypes.WINFUNCTYPE(
     LRESULT_T, wintypes.HWND, wintypes.UINT, WPARAM_T, LPARAM_T
@@ -113,6 +115,18 @@ gdi32.GetStockObject.argtypes = [ctypes.c_int]
 gdi32.GetStockObject.restype = wintypes.HGDIOBJ
 gdi32.Ellipse.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 gdi32.Ellipse.restype = wintypes.BOOL
+gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+gdi32.SetBkMode.restype = ctypes.c_int
+gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+gdi32.SetTextColor.restype = wintypes.COLORREF
+gdi32.TextOutW.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int]
+gdi32.TextOutW.restype = wintypes.BOOL
+gdi32.CreateFontW.argtypes = [
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+]
+gdi32.CreateFontW.restype = wintypes.HFONT
 
 user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = wintypes.ATOM
@@ -190,6 +204,11 @@ class NativeOverlay:
         self.hidden_for_capture = False
         self.hwnd_colors = {}
         self._brushes = {}
+        self.status_text = ""
+        self._status_pos = (15, 15)
+        self._font = None
+        self._err_blinking = False
+        self._err_blink_phase = False
         self._stopped = False
         self.ready = threading.Event()
         self._proc_ref = WNDPROC(self._wnd_proc)
@@ -218,7 +237,17 @@ class NativeOverlay:
             color = self.hwnd_colors.get(hwnd, rgb_to_colorref(*self.dot_color_rgb))
             old_brush = gdi32.SelectObject(hdc, self._get_brush(color))
             old_pen = gdi32.SelectObject(hdc, gdi32.GetStockObject(NULL_PEN))
-            gdi32.Ellipse(hdc, 0, 0, rc.right + 1, rc.bottom + 1)
+            if hwnd == self.status_hwnd and self.status_text:
+                dot_top = max(0, (rc.bottom - self.status_size) // 2)
+                gdi32.Ellipse(hdc, 0, dot_top, self.status_size + 1, dot_top + self.status_size + 1)
+                gdi32.SetBkMode(hdc, 1)
+                gdi32.SetTextColor(hdc, rgb_to_colorref(205, 205, 205))
+                old_font = gdi32.SelectObject(hdc, self._font) if self._font else None
+                gdi32.TextOutW(hdc, self.status_size + 6, 1, self.status_text, len(self.status_text))
+                if old_font:
+                    gdi32.SelectObject(hdc, old_font)
+            else:
+                gdi32.Ellipse(hdc, 0, 0, rc.right + 1, rc.bottom + 1)
             gdi32.SelectObject(hdc, old_pen)
             gdi32.SelectObject(hdc, old_brush)
 
@@ -233,10 +262,22 @@ class NativeOverlay:
         if msg == WM_TIMER and wparam == AUTO_HIDE_TIMER_ID:
             user32.KillTimer(hwnd, AUTO_HIDE_TIMER_ID)
             self._apply_dots([], 0)
-            self._apply_status(rgb_to_colorref(205, 205, 205))
+            self._apply_status_text("", 0.0)
+            self._apply_status(("idle", rgb_to_colorref(205, 205, 205)))
             return 0
         if msg == WM_TIMER and wparam == TOPMOST_TIMER_ID:
             self._reassert_topmost()
+            return 0
+        if msg == WM_TIMER and wparam == BLINK_TIMER_ID:
+            if self._err_blinking and self.status_hwnd:
+                self._err_blink_phase = not self._err_blink_phase
+                blink_color = (
+                    rgb_to_colorref(240, 85, 85)
+                    if self._err_blink_phase
+                    else rgb_to_colorref(245, 200, 75)
+                )
+                self.hwnd_colors[self.status_hwnd] = blink_color
+                user32.InvalidateRect(self.status_hwnd, None, False)
             return 0
         if msg == WM_APP_FLUSH:
             self._drain_commands()
@@ -309,9 +350,18 @@ class NativeOverlay:
                 self.status_hwnd, AUTO_HIDE_TIMER_ID, int(auto_hide_seconds * 1000), None
             )
 
-    def _apply_status(self, colorref):
+    def _apply_status(self, payload):
         if not self.status_hwnd:
             return
+        state, colorref = payload
+        if state == "err":
+            self._err_blinking = True
+            self._err_blink_phase = True
+            user32.SetTimer(self.status_hwnd, BLINK_TIMER_ID, BLINK_INTERVAL_MS, None)
+        else:
+            if self._err_blinking:
+                self._err_blinking = False
+                user32.KillTimer(self.status_hwnd, BLINK_TIMER_ID)
         self.hwnd_colors[self.status_hwnd] = colorref
         if not self.hidden_for_capture:
             user32.ShowWindow(self.status_hwnd, SW_SHOWNA)
@@ -320,6 +370,27 @@ class NativeOverlay:
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
             )
         user32.InvalidateRect(self.status_hwnd, None, False)
+
+    def _apply_status_text(self, text, auto_hide_seconds=0.0):
+        self.status_text = str(text or "").strip()
+        if not self.status_hwnd:
+            return
+        sx, sy = self._status_pos
+        if self.status_text:
+            w = max(self.status_size + 24, self.status_size + 24 + len(self.status_text) * 14)
+            h = max(self.status_size, 28)
+            y = max(2, sy - (h - self.status_size) // 2)
+        else:
+            w = self.status_size
+            h = self.status_size
+            y = sy
+        flags = SWP_NOACTIVATE | (SWP_SHOWWINDOW if not self.hidden_for_capture else 0)
+        user32.SetWindowPos(self.status_hwnd, HWND_TOPMOST, sx, y, w, h, flags)
+        user32.InvalidateRect(self.status_hwnd, None, True)
+        if self.status_text and auto_hide_seconds and auto_hide_seconds > 0:
+            user32.SetTimer(
+                self.status_hwnd, AUTO_HIDE_TIMER_ID, int(auto_hide_seconds * 1000), None
+            )
 
     def _apply_hide_all(self):
         self.hidden_for_capture = True
@@ -362,6 +433,9 @@ class NativeOverlay:
                     self._apply_dots(dots, auto_hide_seconds)
                 elif action == "status":
                     self._apply_status(payload)
+                elif action == "status_text":
+                    text, auto_hide_seconds = payload
+                    self._apply_status_text(text, auto_hide_seconds)
                 elif action == "hide_all":
                     self._apply_hide_all()
                     if payload is not None:
@@ -375,6 +449,7 @@ class NativeOverlay:
         if self.status_hwnd:
             user32.KillTimer(self.status_hwnd, AUTO_HIDE_TIMER_ID)
             user32.KillTimer(self.status_hwnd, TOPMOST_TIMER_ID)
+            user32.KillTimer(self.status_hwnd, BLINK_TIMER_ID)
             self.hwnd_colors.pop(self.status_hwnd, None)
             user32.DestroyWindow(self.status_hwnd)
             self.status_hwnd = None
@@ -386,6 +461,9 @@ class NativeOverlay:
         for brush in self._brushes.values():
             gdi32.DeleteObject(brush)
         self._brushes.clear()
+        if self._font:
+            gdi32.DeleteObject(self._font)
+            self._font = None
 
     def _ui_thread(self):
         wc = WNDCLASSEXW()
@@ -397,6 +475,11 @@ class NativeOverlay:
 
         sh = user32.GetSystemMetrics(SM_CYSCREEN)
         sx, sy = 15, max(10, sh - 62)
+        self._status_pos = (sx, sy)
+        # iQuality=3 (NONANTIALIASED_QUALITY) prevents dark/purple halo fringes on COLORKEY windows
+        self._font = gdi32.CreateFontW(
+            22, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, "Segoe UI"
+        )
         hwnd, ok = self._create_dot_window(
             sx, sy, self.status_size, rgb_to_colorref(205, 205, 205)
         )
@@ -427,6 +510,10 @@ class NativeOverlay:
 
     def clear(self):
         self.mark([], 0.0)
+        self.set_status_text("", 0.0)
+
+    def set_status_text(self, text, auto_hide_seconds=0.0):
+        self._post("status_text", (str(text or ""), float(auto_hide_seconds or 0.0)))
 
     def hide_temporarily(self, wait=True):
         if self._stopped or not self.status_hwnd:
@@ -444,9 +531,10 @@ class NativeOverlay:
             "idle": rgb_to_colorref(205, 205, 205),  # Trắng xám nhạt (Sẵn sàng)
             "busy": rgb_to_colorref(235, 205, 130),  # Vàng nhạt (Đang giải)
             "ok":   rgb_to_colorref(175, 220, 185),  # Xanh nhạt (Xong)
-            "err":  rgb_to_colorref(230, 155, 155),  # Đỏ nhạt (Lỗi)
+            "err":  rgb_to_colorref(240, 85, 85),    # Đỏ-Vàng nhấp nháy (Lỗi)
         }
-        self._post("status", colors.get(state, colors["idle"]))
+        norm_state = state if state in colors else "idle"
+        self._post("status", (norm_state, colors[norm_state]))
 
     def stop(self):
         if self._stopped:
