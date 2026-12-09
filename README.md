@@ -60,6 +60,7 @@ Khi Gemini hết quota hoặc quá tải (`429` / `503` / `504`), ứng dụng t
 - **Chạy nhanh bằng 1 click:**
   - Nháy đúp [run_solver.bat](run_solver.bat) để chạy kèm cửa sổ log UTF-8 (nếu chưa có bất kỳ API key nào, script sẽ hỏi nhập và tự lưu vào `GEMINI_API_KEYS`).
   - Hoặc nháy đúp [run_silent.vbs](run_silent.vbs) để chạy ngầm hoàn toàn (không hiện cửa sổ terminal).
+  - Để tắt khi đang chạy ngầm bằng `run_silent.vbs`, nháy đúp [stop_silent.bat](stop_silent.bat).
 
 - **Chạy bằng lệnh trong PowerShell:**
   ```powershell
